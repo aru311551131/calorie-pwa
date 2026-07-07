@@ -3,6 +3,8 @@ const supabaseUrl = "https://cxewqhmfpqcsfjqdokud.supabase.co";
 const supabaseAnonKey = "sb_publishable_Jz2mLPi94Dp7Vkve2XcGoQ_a9E5u8BG";
 const cloudTableName = "nutrition_states";
 const cloudClient = window.supabase?.createClient(supabaseUrl, supabaseAnonKey) || null;
+const entryColors = ["white", "mint", "coral"];
+const defaultEntryColor = "white";
 
 const defaultFoods = [
   { id: "raw-skinless-chicken-breast", name: "雞胸（去皮）", calories: 110, protein: 23, basis: "100g 生食重", builtIn: true },
@@ -22,6 +24,7 @@ let currentUser = null;
 let syncTimer = null;
 let isApplyingCloudState = false;
 let currentView = "home";
+let entryDragState = null;
 
 const els = {
   appShell: document.querySelector("#appShell"),
@@ -125,6 +128,8 @@ function bindEvents() {
       name: els.entryName.value.trim(),
       protein: toNumber(els.entryProtein.value),
       calories: Math.round(toNumber(els.entryCalories.value)),
+      sortOrder: getNextEntrySortOrder(els.entryDate.value),
+      color: defaultEntryColor,
     };
 
     if (!entry.name || !entry.date) return;
@@ -313,7 +318,7 @@ function renderDay() {
   const weight = getWeightForDate(selectedDate);
   const entries = state.entries
     .filter((entry) => entry.date === selectedDate)
-    .sort((a, b) => a.id.localeCompare(b.id));
+    .sort(compareEntryOrder);
 
   els.dayTitle.textContent = formatDateTitle(date);
   els.dailyWeight.textContent = formatWeight(weight);
@@ -333,15 +338,109 @@ function renderDay() {
 
   entries.forEach((entry) => {
     const node = els.entryTemplate.content.firstElementChild.cloneNode(true);
+    node.dataset.entryId = entry.id;
+    node.dataset.color = normalizeEntryColor(entry.color);
     node.querySelector("h3").textContent = entry.name;
     node.querySelector("p").textContent = `${entry.calories} kcal · ${formatAmount(entry.protein)} g 蛋白質`;
-    node.querySelector("button").addEventListener("click", () => {
+    node.querySelector(".entry-drag-handle").addEventListener("pointerdown", (event) => {
+      startEntryDrag(event, entry.id);
+    });
+    node.querySelectorAll("[data-entry-color]").forEach((button) => {
+      const color = button.dataset.entryColor;
+      const isSelected = color === node.dataset.color;
+      button.classList.toggle("is-selected", isSelected);
+      button.setAttribute("aria-pressed", isSelected ? "true" : "false");
+      button.addEventListener("click", () => {
+        setEntryColor(entry.id, color);
+      });
+    });
+    node.querySelector("[data-entry-delete]").addEventListener("click", () => {
       state.entries = state.entries.filter((item) => item.id !== entry.id);
       saveState();
       render();
     });
     els.entryList.append(node);
   });
+}
+
+function startEntryDrag(event, entryId) {
+  if (event.button !== undefined && event.button !== 0) return;
+
+  const item = event.currentTarget.closest(".entry-item");
+  if (!item) return;
+
+  entryDragState = {
+    entryId,
+    pointerId: event.pointerId,
+    date: selectedDate,
+  };
+
+  item.classList.add("is-dragging");
+  document.body.classList.add("is-dragging-entry");
+  document.addEventListener("pointermove", moveEntryDrag);
+  document.addEventListener("pointerup", finishEntryDrag);
+  document.addEventListener("pointercancel", finishEntryDrag);
+  event.preventDefault();
+}
+
+function moveEntryDrag(event) {
+  if (!entryDragState || event.pointerId !== entryDragState.pointerId) return;
+
+  const dragging = els.entryList.querySelector(".entry-item.is-dragging");
+  if (!dragging) return;
+
+  const siblings = [...els.entryList.querySelectorAll(".entry-item:not(.is-dragging)")];
+  const nextSibling = siblings.find((item) => {
+    const rect = item.getBoundingClientRect();
+    return event.clientY < rect.top + rect.height / 2;
+  });
+
+  els.entryList.insertBefore(dragging, nextSibling || null);
+}
+
+function finishEntryDrag(event) {
+  if (!entryDragState || event.pointerId !== entryDragState.pointerId) return;
+
+  document.removeEventListener("pointermove", moveEntryDrag);
+  document.removeEventListener("pointerup", finishEntryDrag);
+  document.removeEventListener("pointercancel", finishEntryDrag);
+  document.body.classList.remove("is-dragging-entry");
+
+  const dragging = els.entryList.querySelector(".entry-item.is-dragging");
+  if (dragging) dragging.classList.remove("is-dragging");
+
+  saveEntryOrderFromList(entryDragState.date);
+  entryDragState = null;
+}
+
+function saveEntryOrderFromList(dateValue) {
+  const orderedIds = [...els.entryList.querySelectorAll(".entry-item")]
+    .map((item) => item.dataset.entryId)
+    .filter(Boolean);
+
+  if (!orderedIds.length) return;
+
+  const orderById = new Map(orderedIds.map((id, index) => [id, index]));
+  state.entries.forEach((entry) => {
+    if (entry.date === dateValue && orderById.has(entry.id)) {
+      entry.sortOrder = orderById.get(entry.id);
+    }
+  });
+
+  saveState();
+  renderDay();
+}
+
+function setEntryColor(entryId, color) {
+  const entry = state.entries.find((item) => item.id === entryId);
+  if (!entry) return;
+
+  const nextColor = normalizeEntryColor(color);
+  if (entry.color === nextColor) return;
+
+  entry.color = nextColor;
+  saveState();
+  renderDay();
 }
 
 function renderFoodTools() {
@@ -442,6 +541,27 @@ function getTotalsForDate(dateValue) {
     },
     { calories: 0, protein: 0, count: 0 },
   );
+}
+
+function getNextEntrySortOrder(dateValue) {
+  const orders = state.entries
+    .filter((entry) => entry.date === dateValue)
+    .map((entry) => Number(entry.sortOrder))
+    .filter(Number.isFinite);
+
+  if (!orders.length) return 0;
+  return Math.max(...orders) + 1;
+}
+
+function compareEntryOrder(a, b) {
+  const orderA = Number.isFinite(Number(a.sortOrder)) ? Number(a.sortOrder) : Number.MAX_SAFE_INTEGER;
+  const orderB = Number.isFinite(Number(b.sortOrder)) ? Number(b.sortOrder) : Number.MAX_SAFE_INTEGER;
+  if (orderA !== orderB) return orderA - orderB;
+  return String(a.id || "").localeCompare(String(b.id || ""));
+}
+
+function normalizeEntryColor(value) {
+  return entryColors.includes(value) ? value : defaultEntryColor;
 }
 
 function getCalendarTotalsDisplay(totals, weight) {
@@ -888,15 +1008,42 @@ function normalizeStoredState(stored) {
 
 function normalizeEntries(entries) {
   if (!Array.isArray(entries)) return [];
-  return entries
-    .map((entry) => ({
+  const normalized = entries
+    .map((entry, index) => ({
       id: entry.id || createId(),
       date: entry.date,
       name: String(entry.name || "").trim(),
       protein: roundOne(entry.protein),
       calories: Math.round(toNumber(entry.calories)),
+      sortOrder: toEntrySortOrder(entry.sortOrder, index),
+      color: normalizeEntryColor(entry.color),
     }))
     .filter((entry) => isDateInputValue(entry.date) && entry.name);
+
+  return normalizeEntrySortOrders(normalized);
+}
+
+function normalizeEntrySortOrders(entries) {
+  const grouped = new Map();
+  entries.forEach((entry) => {
+    if (!grouped.has(entry.date)) grouped.set(entry.date, []);
+    grouped.get(entry.date).push(entry);
+  });
+
+  grouped.forEach((items) => {
+    items.sort(compareEntryOrder);
+    items.forEach((entry, index) => {
+      entry.sortOrder = index;
+      entry.color = normalizeEntryColor(entry.color);
+    });
+  });
+
+  return entries;
+}
+
+function toEntrySortOrder(value, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
 }
 
 function getStoredSelectedDate(stored) {

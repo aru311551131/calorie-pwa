@@ -234,11 +234,21 @@
 
     <template id="entryTemplate">
       <article class="entry-item">
-        <div>
+        <button class="entry-drag-handle" type="button" title="拖曳排序" aria-label="拖曳排序">
+          <span aria-hidden="true">::</span>
+        </button>
+        <div class="entry-main">
           <h3></h3>
           <p></p>
         </div>
-        <button class="text-button danger" type="button">刪除</button>
+        <div class="entry-actions">
+          <div class="entry-color-controls" aria-label="項目顏色">
+            <button class="entry-color-button is-white" type="button" data-entry-color="white" title="白色" aria-label="白色"></button>
+            <button class="entry-color-button is-mint" type="button" data-entry-color="mint" title="綠色" aria-label="綠色"></button>
+            <button class="entry-color-button is-coral" type="button" data-entry-color="coral" title="粉色" aria-label="粉色"></button>
+          </div>
+          <button class="text-button danger" type="button" data-entry-delete>刪除</button>
+        </div>
       </article>
     </template>
 

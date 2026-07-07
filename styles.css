@@ -468,14 +468,105 @@ button:focus-visible {
 }
 
 .entry-item {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
   gap: 14px;
   padding: 13px 14px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--surface);
+  transition:
+    border-color 0.18s ease,
+    background 0.18s ease,
+    box-shadow 0.18s ease,
+    opacity 0.18s ease;
+}
+
+.entry-item[data-color="mint"] {
+  background: var(--teal-soft);
+  border-color: #bddfd1;
+}
+
+.entry-item[data-color="coral"] {
+  background: var(--coral-soft);
+  border-color: #efc4bb;
+}
+
+.entry-item.is-dragging {
+  opacity: 0.72;
+  box-shadow: 0 12px 30px rgba(35, 48, 37, 0.18);
+}
+
+.entry-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 38px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--muted);
+  cursor: grab;
+  touch-action: none;
+}
+
+.entry-drag-handle:active {
+  cursor: grabbing;
+}
+
+.entry-drag-handle span {
+  font-weight: 820;
+  letter-spacing: -1px;
+  transform: rotate(90deg);
+}
+
+.is-dragging-entry {
+  user-select: none;
+}
+
+.entry-main {
+  min-width: 0;
+}
+
+.entry-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.entry-color-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.entry-color-button {
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  padding: 0;
+}
+
+.entry-color-button.is-mint {
+  background: var(--teal-soft);
+  border-color: #bddfd1;
+}
+
+.entry-color-button.is-coral {
+  background: var(--coral-soft);
+  border-color: #efc4bb;
+}
+
+.entry-color-button.is-selected {
+  box-shadow:
+    0 0 0 2px var(--surface),
+    0 0 0 4px var(--green);
 }
 
 .entry-item h3 {
@@ -656,6 +747,17 @@ button:focus-visible {
   .export-pane,
   .food-pane {
     padding: 14px;
+  }
+
+  .entry-item {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .entry-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
   }
 
   .day-button {
