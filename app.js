@@ -1,9 +1,11 @@
+import { cancelDrag, sortHandle } from "./sorting.js";
+
 const storageKey = "daily-nutrition-pwa-v1";
 const supabaseUrl = "https://cxewqhmfpqcsfjqdokud.supabase.co";
 const supabaseAnonKey = "sb_publishable_Jz2mLPi94Dp7Vkve2XcGoQ_a9E5u8BG";
 const cloudTableName = "nutrition_states";
 const cloudClient = window.supabase?.createClient(supabaseUrl, supabaseAnonKey) || null;
-const entryColors = ["white", "mint", "coral"];
+const entryColors = [...document.querySelector("#entryTemplate").content.querySelectorAll("option")].map(option => option.value);
 const defaultEntryColor = "white";
 
 const defaultFoods = [
@@ -16,15 +18,19 @@ const defaultFoods = [
   { id: "egg-per-piece", name: "雞蛋（1顆）", calories: 70, protein: 6, basis: "1顆", builtIn: true },
 ];
 
-let state = loadState();
+let state = createDefaultState();
 let selectedDate = state.lastSelectedDate;
 let visibleMonth = startOfMonth(parseDateInput(selectedDate));
 let storageWarningShown = false;
 let currentUser = null;
 let syncTimer = null;
-let isApplyingCloudState = false;
+let cloudTimestamp = null;
+let savePending = false;
+let conflicted = false;
 let currentView = "home";
-let entryDragState = null;
+let editingId = null;
+let cloudReady = false;
+let saveQueue = Promise.resolve(true);
 
 const els = {
   appShell: document.querySelector("#appShell"),
@@ -52,6 +58,10 @@ const els = {
   entryProtein: document.querySelector("#entryProtein"),
   entryCalories: document.querySelector("#entryCalories"),
   entryList: document.querySelector("#entryList"),
+  entrySubmit: document.querySelector("#entrySubmit"),
+  cancelEdit: document.querySelector("#cancelEdit"),
+  backupButton: document.querySelector("#backupButton"),
+  backupStatus: document.querySelector("#backupStatus"),
   entryTemplate: document.querySelector("#entryTemplate"),
   foodSearch: document.querySelector("#foodSearch"),
   foodSelect: document.querySelector("#foodSelect"),
@@ -110,7 +120,9 @@ function bindEvents() {
     render();
   });
 
+  els.cancelEdit.addEventListener("click", resetEntryForm);
   els.backToCalendarButton.addEventListener("click", () => {
+    resetEntryForm();
     showCalendarView();
   });
 
@@ -122,22 +134,28 @@ function bindEvents() {
 
   els.entryForm.addEventListener("submit", (event) => {
     event.preventDefault();
+    const original = state.entries.find(item => item.id === editingId);
+    if (editingId && !original) {
+      resetEntryForm();
+      window.alert("這筆紀錄已被刪除。");
+      return;
+    }
+    const date = els.entryDate.value;
     const entry = {
-      id: createId(),
-      date: els.entryDate.value,
+      id: original?.id ?? createId(),
+      date,
       name: els.entryName.value.trim(),
-      protein: toNumber(els.entryProtein.value),
+      protein: roundOne(toNumber(els.entryProtein.value)),
       calories: Math.round(toNumber(els.entryCalories.value)),
-      sortOrder: getNextEntrySortOrder(els.entryDate.value),
-      color: defaultEntryColor,
+      sortOrder: original?.sortOrder ?? getNextEntrySortOrder(date),
+      color: original?.color ?? defaultEntryColor,
     };
-
-    if (!entry.name || !entry.date) return;
-    state.entries.push(entry);
+    if (!entry.name || !isDateInputValue(date)) return;
+    if (original) Object.assign(original, entry);
+    else state.entries.push(entry);
     setSelectedDate(entry.date, false);
     saveState();
-    els.entryForm.reset();
-    els.entryDate.value = entry.date;
+    resetEntryForm();
     render();
     els.entryName.focus();
   });
@@ -187,13 +205,18 @@ function bindEvents() {
     exportRange(els.exportStartDate.value, els.exportEndDate.value);
   });
 
+  els.backupButton.addEventListener("click", exportBackup);
   els.resetButton.addEventListener("click", () => {
-    const confirmed = window.confirm("確定要清除所有本機紀錄和自訂食物嗎？這個動作不能復原。");
-    if (!confirmed) return;
+    if (currentUser || !window.confirm("清除這台裝置的本機資料？雲端紀錄會保留。")) return;
+    for (const key of Object.keys(localStorage)) {
+      if (key === storageKey || key.startsWith(storageKey + ":")) localStorage.removeItem(key);
+    }
     state = createDefaultState();
-    setSelectedDate(state.lastSelectedDate, false);
-    saveState();
     render();
+  });
+  window.addEventListener("pagehide", flushCloudSave);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) flushCloudSave();
   });
 
   els.updateButton.addEventListener("click", refreshAppVersion);
@@ -244,7 +267,7 @@ function showDayView(dateValue = selectedDate) {
 }
 
 function updateAppView() {
-  const isLoggedIn = Boolean(currentUser);
+  const isLoggedIn = Boolean(currentUser) && cloudReady;
   const isRecovery = isPasswordRecoveryVisible();
 
   if (!isLoggedIn || isRecovery) {
@@ -312,7 +335,29 @@ function renderCalendar() {
   }
 }
 
+function resetEntryForm() {
+  editingId = null;
+  els.entryForm.reset();
+  els.entryDate.value = selectedDate;
+  els.entryDate.disabled = false;
+  els.cancelEdit.hidden = true;
+  els.entrySubmit.textContent = "加入紀錄";
+}
+
+function editEntry(entry) {
+  editingId = entry.id;
+  els.entryDate.disabled = true;
+  els.entryName.value = entry.name;
+  els.entryProtein.value = entry.protein;
+  els.entryCalories.value = entry.calories;
+  els.cancelEdit.hidden = false;
+  els.entrySubmit.textContent = "儲存修改";
+  els.entryName.focus({ preventScroll: true });
+  els.entryForm.scrollIntoView({ block: "center" });
+}
+
 function renderDay() {
+  cancelDrag();
   const date = parseDateInput(selectedDate);
   const totals = getTotalsForDate(selectedDate);
   const weight = getWeightForDate(selectedDate);
@@ -342,19 +387,19 @@ function renderDay() {
     node.dataset.color = normalizeEntryColor(entry.color);
     node.querySelector("h3").textContent = entry.name;
     node.querySelector("p").textContent = `${entry.calories} kcal · ${formatAmount(entry.protein)} g 蛋白質`;
-    node.querySelector(".entry-drag-handle").addEventListener("pointerdown", (event) => {
-      startEntryDrag(event, entry.id);
+    node.prepend(sortHandle(node, entry, saveEntryOrder));
+    const picker = node.querySelector(".entry-color");
+    picker.value = node.dataset.color;
+    picker.setAttribute("aria-label", entry.name + " 顏色");
+    picker.addEventListener("change", () => {
+      entry.color = normalizeEntryColor(picker.value);
+      node.dataset.color = entry.color;
+      saveState();
     });
-    node.querySelectorAll("[data-entry-color]").forEach((button) => {
-      const color = button.dataset.entryColor;
-      const isSelected = color === node.dataset.color;
-      button.classList.toggle("is-selected", isSelected);
-      button.setAttribute("aria-pressed", isSelected ? "true" : "false");
-      button.addEventListener("click", () => {
-        setEntryColor(entry.id, color);
-      });
-    });
+    node.querySelector(".edit-entry").addEventListener("click", () => editEntry(entry));
     node.querySelector("[data-entry-delete]").addEventListener("click", () => {
+      if (!window.confirm("刪除「" + entry.name + "」這筆紀錄？")) return;
+      if (editingId === entry.id) resetEntryForm();
       state.entries = state.entries.filter((item) => item.id !== entry.id);
       saveState();
       render();
@@ -363,84 +408,23 @@ function renderDay() {
   });
 }
 
-function startEntryDrag(event, entryId) {
-  if (event.button !== undefined && event.button !== 0) return;
-
-  const item = event.currentTarget.closest(".entry-item");
-  if (!item) return;
-
-  entryDragState = {
-    entryId,
-    pointerId: event.pointerId,
-    date: selectedDate,
-  };
-
-  item.classList.add("is-dragging");
-  document.body.classList.add("is-dragging-entry");
-  document.addEventListener("pointermove", moveEntryDrag);
-  document.addEventListener("pointerup", finishEntryDrag);
-  document.addEventListener("pointercancel", finishEntryDrag);
-  event.preventDefault();
-}
-
-function moveEntryDrag(event) {
-  if (!entryDragState || event.pointerId !== entryDragState.pointerId) return;
-
-  const dragging = els.entryList.querySelector(".entry-item.is-dragging");
-  if (!dragging) return;
-
-  const siblings = [...els.entryList.querySelectorAll(".entry-item:not(.is-dragging)")];
-  const nextSibling = siblings.find((item) => {
-    const rect = item.getBoundingClientRect();
-    return event.clientY < rect.top + rect.height / 2;
-  });
-
-  els.entryList.insertBefore(dragging, nextSibling || null);
-}
-
-function finishEntryDrag(event) {
-  if (!entryDragState || event.pointerId !== entryDragState.pointerId) return;
-
-  document.removeEventListener("pointermove", moveEntryDrag);
-  document.removeEventListener("pointerup", finishEntryDrag);
-  document.removeEventListener("pointercancel", finishEntryDrag);
-  document.body.classList.remove("is-dragging-entry");
-
-  const dragging = els.entryList.querySelector(".entry-item.is-dragging");
-  if (dragging) dragging.classList.remove("is-dragging");
-
-  saveEntryOrderFromList(entryDragState.date);
-  entryDragState = null;
-}
-
-function saveEntryOrderFromList(dateValue) {
-  const orderedIds = [...els.entryList.querySelectorAll(".entry-item")]
-    .map((item) => item.dataset.entryId)
-    .filter(Boolean);
-
-  if (!orderedIds.length) return;
-
-  const orderById = new Map(orderedIds.map((id, index) => [id, index]));
-  state.entries.forEach((entry) => {
-    if (entry.date === dateValue && orderById.has(entry.id)) {
-      entry.sortOrder = orderById.get(entry.id);
-    }
-  });
-
+function saveEntryOrder(ids) {
+  const positions = new Map(ids.map((id, index) => [id, index]));
+  for (const entry of state.entries) {
+    if (entry.date === selectedDate && positions.has(entry.id)) entry.sortOrder = positions.get(entry.id);
+  }
   saveState();
-  renderDay();
 }
 
-function setEntryColor(entryId, color) {
-  const entry = state.entries.find((item) => item.id === entryId);
-  if (!entry) return;
-
-  const nextColor = normalizeEntryColor(color);
-  if (entry.color === nextColor) return;
-
-  entry.color = nextColor;
+function saveFoodOrder(ids) {
+  // When searching, only swap the visible items within their original slots.
+  const foods = new Map(state.foods.map(food => [food.id, food]));
+  const visible = new Set(ids);
+  let next = 0;
+  state.foods = state.foods.map(food => visible.has(food.id) ? foods.get(ids[next++]) : food);
   saveState();
-  renderDay();
+  renderFoodSelect();
+  updateCalculator();
 }
 
 function renderFoodTools() {
@@ -466,6 +450,7 @@ function renderFoodSelect() {
 }
 
 function renderFoodTable() {
+  cancelDrag();
   const query = els.foodSearch.value.trim().toLocaleLowerCase();
   els.foodTableBody.innerHTML = "";
 
@@ -474,6 +459,7 @@ function renderFoodTable() {
     .forEach((food) => {
       const row = document.createElement("tr");
       row.innerHTML = `
+        <td class="order-column"></td>
         <td>${escapeHtml(food.name)}</td>
         <td>${escapeHtml(getBaseLabel(food))}</td>
         <td>${food.calories} kcal</td>
@@ -481,6 +467,7 @@ function renderFoodTable() {
         <td></td>
       `;
 
+      row.firstElementChild.append(sortHandle(row, food, saveFoodOrder));
       const actionCell = row.lastElementChild;
       const chooseButton = document.createElement("button");
       chooseButton.type = "button";
@@ -500,6 +487,7 @@ function renderFoodTable() {
         removeButton.className = "text-button danger";
         removeButton.textContent = "移除";
         removeButton.addEventListener("click", () => {
+          if (!window.confirm("移除自訂食物「" + food.name + "」？")) return;
           state.foods = state.foods.filter((item) => item.id !== food.id);
           saveState();
           renderFoodTools();
@@ -613,33 +601,34 @@ function setSelectedDate(dateValue, shouldSave = true) {
   state.lastSelectedDate = dateValue;
   visibleMonth = startOfMonth(parseDateInput(dateValue));
   els.entryDate.value = dateValue;
-  if (shouldSave) saveState();
+  if (shouldSave) cacheState();
 }
 
-function loadState() {
+function cacheState() {
+  if (!currentUser) return;
   try {
-    const stored = JSON.parse(window.localStorage.getItem(storageKey));
-    return normalizeStoredState(stored);
-  } catch {
-    return createDefaultState();
-  }
-}
-
-function saveState() {
-  try {
-    window.localStorage.setItem(storageKey, JSON.stringify(state));
-    if (!isApplyingCloudState) scheduleCloudSave();
+    localStorage.setItem(storageKey + ":" + currentUser.id, JSON.stringify(state));
   } catch {
     if (!storageWarningShown) {
       storageWarningShown = true;
-      window.alert("瀏覽器目前沒有允許本機儲存，關閉分頁後資料可能不會保留。請確認不是私密瀏覽，並允許網站資料儲存。");
+      window.alert("瀏覽器無法保留本機快取，請確認雲端已同步。");
     }
   }
 }
 
+function saveState() {
+  if (!currentUser || !cloudReady) return;
+  cacheState();
+  savePending = true;
+  if (conflicted) return;
+  setAuthStatus("儲存中...");
+  window.clearTimeout(syncTimer);
+  syncTimer = window.setTimeout(flushCloudSave, 250);
+}
+
 async function initCloudAuth() {
   if (!cloudClient) {
-    setAuthStatus("無法載入雲端同步套件，本機模式仍可使用。");
+    setAuthStatus("無法載入雲端同步套件，請檢查連線再重新整理。");
     return;
   }
 
@@ -772,99 +761,114 @@ async function saveNewPassword() {
 
 async function signOut() {
   if (!cloudClient) return;
-  await cloudClient.auth.signOut();
-  currentUser = null;
-  hidePasswordRecoveryForm();
-  updateAuthUi();
-  setAuthStatus("已登出，本機資料仍保留在這台裝置。");
+  if (!await flushCloudSave() && !window.confirm("仍有未同步的修改，建議先下載完整備份。確定登出？")) return;
+  const { error } = await cloudClient.auth.signOut();
+  if (error) setAuthStatus(formatCloudError(error));
 }
 
 async function handleCloudSession(session) {
-  currentUser = session?.user || null;
+  const user = session?.user || null;
+  if (user && currentUser?.id === user.id && cloudReady) return;
+  clearTimeout(syncTimer);
+  currentUser = user;
+  saveQueue = Promise.resolve(true);
+  cloudReady = false;
+  savePending = false;
+  conflicted = false;
+  cloudTimestamp = null;
+  state = createDefaultState();
+  resetEntryForm();
+  els.foodForm.reset();
+  els.foodSearch.value = "";
+  els.backupStatus.textContent = "";
   updateAuthUi();
-  if (!currentUser) {
-    setAuthStatus("未登入，本機資料只會留在這台裝置。");
+  if (!user) {
+    hidePasswordRecoveryForm();
+    setAuthStatus("請用信箱和密碼登入。");
     return;
   }
-
-  els.authEmail.value = currentUser.email || "";
+  els.authEmail.value = user.email || "";
   els.authPassword.value = "";
   await syncCloudState();
 }
 
 async function syncCloudState() {
-  if (!cloudClient || !currentUser) return;
-
-  setAuthStatus("同步中...");
+  const user = currentUser;
+  if (!user || !cloudClient) return;
   els.manualSyncButton.disabled = true;
-
+  els.workspace.inert = true;
   try {
-    const { data, error } = await cloudClient
-      .from(cloudTableName)
-      .select("data, updated_at")
-      .eq("user_id", currentUser.id)
-      .maybeSingle();
-
+    if (conflicted) {
+      if (!window.confirm("重新載入雲端將捨棄這台裝置未同步的修改。已備份並確認重新載入？")) return;
+    } else if (!await flushCloudSave()) return;
+    if (currentUser !== user) return;
+    setAuthStatus("同步中...");
+    const { data, error } = await cloudClient.from(cloudTableName)
+      .select("data, updated_at").eq("user_id", user.id).maybeSingle();
+    if (currentUser !== user) return;
     if (error) throw error;
-
-    if (data?.data) {
-      applyCloudState(normalizeStoredState(data.data));
-      await saveCloudState();
-      setAuthStatus(`已載入雲端資料：${currentUser.email || "已登入帳號"}`);
-    } else {
-      await saveCloudState();
-      setAuthStatus(`已建立雲端資料：${currentUser.email || "已登入帳號"}`);
-    }
+    cloudTimestamp = data?.updated_at ?? null;
+    saveQueue = Promise.resolve(true);
+    state = normalizeStoredState(data?.data);
+    cloudReady = true;
+    conflicted = false;
+    savePending = false;
+    setSelectedDate(state.lastSelectedDate);
+    resetEntryForm();
+    render();
+    setAuthStatus("已同步：" + user.email);
   } catch (error) {
-    isApplyingCloudState = false;
-    setAuthStatus(`同步失敗：${formatCloudError(error)}`);
+    if (currentUser === user) setAuthStatus("同步失敗：" + formatCloudError(error));
   } finally {
-    els.manualSyncButton.disabled = !currentUser;
+    if (currentUser === user) {
+      els.workspace.inert = false;
+      els.manualSyncButton.disabled = false;
+    }
   }
 }
 
-function scheduleCloudSave() {
-  if (!cloudClient || !currentUser) return;
-  window.clearTimeout(syncTimer);
-  syncTimer = window.setTimeout(() => {
-    saveCloudState();
-  }, 700);
-}
-
-async function saveCloudState() {
-  if (!cloudClient || !currentUser) return;
-
-  const { error } = await cloudClient.from(cloudTableName).upsert({
-    user_id: currentUser.id,
-    data: serializeState(state),
-    updated_at: new Date().toISOString(),
+function flushCloudSave() {
+  clearTimeout(syncTimer);
+  const user = currentUser;
+  if (!user || !cloudReady || !savePending || conflicted) return saveQueue;
+  savePending = false;
+  const data = serializeState(state);
+  saveQueue = saveQueue.then(async () => {
+    if (currentUser !== user || conflicted) return false;
+    const updated_at = new Date().toISOString();
+    const table = cloudClient.from(cloudTableName);
+    const query = cloudTimestamp
+      ? table.update({ data, updated_at }).eq("user_id", user.id).eq("updated_at", cloudTimestamp)
+      : table.insert({ user_id: user.id, data, updated_at });
+    const result = await query.select("updated_at").maybeSingle();
+    if (currentUser !== user) return false;
+    if (result.error && result.error.code !== "23505") throw result.error;
+    if (!result.data) {
+      conflicted = true;
+      setAuthStatus("其他裝置有更新。請先下載完整備份，再按立即同步。");
+      return false;
+    }
+    cloudTimestamp = result.data.updated_at;
+    if (!savePending) setAuthStatus("已同步：" + user.email);
+    return true;
+  }).catch(error => {
+    if (currentUser === user) {
+      savePending = true;
+      setAuthStatus("雲端儲存失敗：" + formatCloudError(error));
+    }
+    return false;
   });
-
-  if (error) {
-    setAuthStatus(`雲端儲存失敗：${formatCloudError(error)}`);
-    return;
-  }
-
-  setAuthStatus(`已同步：${currentUser.email || "已登入帳號"}`);
+  return saveQueue;
 }
 
 function serializeState(source) {
   return {
     entries: normalizeEntries(source.entries),
     foods: getCustomFoods(source.foods),
+    foodOrder: source.foods.map(food => food.id),
     weights: normalizeWeights(source.weights),
     lastSelectedDate: isDateInputValue(source.lastSelectedDate) ? source.lastSelectedDate : selectedDate,
   };
-}
-
-function applyCloudState(cloudState) {
-  isApplyingCloudState = true;
-  state = cloudState;
-  selectedDate = cloudState.lastSelectedDate;
-  visibleMonth = startOfMonth(parseDateInput(selectedDate));
-  window.localStorage.setItem(storageKey, JSON.stringify(state));
-  isApplyingCloudState = false;
-  render();
 }
 
 function updateAuthUi() {
@@ -879,6 +883,8 @@ function updateAuthUi() {
     els.authForm.hidden = isLoggedIn;
   }
   els.signOutButton.hidden = !isLoggedIn;
+  els.resetButton.hidden = isLoggedIn;
+  els.manualSyncButton.hidden = !isLoggedIn;
   els.manualSyncButton.disabled = !isLoggedIn;
   updateAppView();
 }
@@ -921,17 +927,19 @@ function formatCloudError(error) {
 
 async function refreshAppVersion() {
   const originalText = els.updateButton.querySelector(".button-text").textContent;
+  if (!await flushCloudSave()) return;
   els.updateButton.disabled = true;
   els.updateButton.querySelector(".button-text").textContent = "更新中";
 
   try {
     if ("serviceWorker" in navigator) {
       const registrations = await navigator.serviceWorker.getRegistrations();
-      await Promise.all(registrations.map((registration) => registration.unregister()));
+      const scope = new URL("./", location.href).href;
+      await Promise.all(registrations.filter(reg => reg.scope === scope).map(reg => reg.unregister()));
     }
     if ("caches" in window) {
       const keys = await caches.keys();
-      await Promise.all(keys.map((key) => caches.delete(key)));
+      await Promise.all(keys.filter(key => key.startsWith("daily-nutrition-pwa-")).map(key => caches.delete(key)));
     }
   } finally {
     els.updateButton.querySelector(".button-text").textContent = originalText;
@@ -939,6 +947,26 @@ async function refreshAppVersion() {
     url.searchParams.set("refresh", Date.now().toString());
     window.location.replace(url.toString());
   }
+}
+
+function exportBackup() {
+  if (!currentUser || !cloudReady) return;
+  const data = serializeState(state);
+  const backup = {
+    format: "calorie-pwa",
+    version: 1,
+    source: "supabase",
+    userId: currentUser.id,
+    exportedAt: new Date().toISOString(),
+    data,
+  };
+  const name = "nutrition-backup-" + toDateInputValue(new Date()) + ".json";
+  downloadTextFile(name, JSON.stringify(backup), "application/json;charset=utf-8");
+  els.backupStatus.textContent = backupSummary(data);
+}
+
+function backupSummary(data) {
+  return "飲食 " + data.entries.length + " 筆、體重 " + Object.keys(data.weights).length + " 筆、自訂食物 " + data.foods.length + " 項";
 }
 
 function exportRange(startValue, endValue) {
@@ -983,7 +1011,7 @@ function downloadTextFile(filename, content, type) {
   document.body.append(link);
   link.click();
   link.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
 function createDefaultState() {
@@ -1000,7 +1028,7 @@ function normalizeStoredState(stored) {
   const entries = normalizeEntries(stored.entries);
   return {
     entries,
-    foods: mergeFoods(Array.isArray(stored.foods) ? stored.foods : []),
+    foods: mergeFoods(Array.isArray(stored.foods) ? stored.foods : [], stored.foodOrder),
     weights: normalizeWeights(stored.weights),
     lastSelectedDate: getStoredSelectedDate({ ...stored, entries }),
   };
@@ -1053,13 +1081,20 @@ function getStoredSelectedDate(stored) {
   return toDateInputValue(new Date());
 }
 
-function mergeFoods(savedFoods) {
+function mergeFoods(savedFoods, foodOrder) {
   const byId = new Map(defaultFoods.map((food) => [food.id, food]));
   savedFoods
     .filter((food) => !food.builtIn)
     .map(normalizeCustomFood)
     .forEach((food) => byId.set(food.id, food));
-  return Array.from(byId.values());
+  const sorted = [];
+  if (Array.isArray(foodOrder)) {
+    for (const id of foodOrder) {
+      if (byId.has(id)) sorted.push(byId.get(id));
+      byId.delete(id);
+    }
+  }
+  return sorted.concat([...byId.values()]);
 }
 
 function getCustomFoods(foods) {
