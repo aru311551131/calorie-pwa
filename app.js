@@ -578,9 +578,9 @@ function setAuthStatus(message) {
 
 function cloudError(error) {
   const messages = {
-    "auth/email-already-in-use": "此信箱已建立帳號，請登入或重設密碼。",
+    "auth/email-already-in-use": "此信箱已有帳號，請登入或按「設定／忘記密碼」。",
     "auth/invalid-email": "請確認信箱格式。",
-    "auth/invalid-credential": "信箱或密碼錯誤。",
+    "auth/invalid-credential": "請確認信箱及密碼。舊版帳號首次登入請先按「設定／忘記密碼」。",
     "auth/weak-password": "請使用至少 6 碼的密碼。",
     "auth/network-request-failed": "請確認網路連線。",
     "auth/too-many-requests": "嘗試次數過多，請稍後再試。",
@@ -600,7 +600,7 @@ async function authenticate(action) {
   try {
     if (action === "reset") {
       await sendPasswordResetEmail(auth, email);
-      setAuthStatus("請到信箱查看密碼重設信。");
+      setAuthStatus("若此信箱已註冊，請開啟信中的連結設定密碼，再回來登入。");
     } else {
       setAuthStatus("登入中...");
       const login = action === "signup" ? createUserWithEmailAndPassword : signInWithEmailAndPassword;
