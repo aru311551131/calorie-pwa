@@ -1,10 +1,22 @@
 import { cancelDrag, sortHandle } from "./sorting.js";
+import { firebaseConfig } from "./firebase-config.js";
+import { packRecords, unpackRecords, parseBackup } from "./records.js";
+import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
+import {
+  getAuth, onAuthStateChanged, signInWithEmailAndPassword,
+  createUserWithEmailAndPassword, sendPasswordResetEmail, signOut,
+} from "https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js";
+import {
+  initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection,
+  doc, onSnapshot, writeBatch, deleteField, runTransaction, getDocsFromServer,
+  query, limit, waitForPendingWrites, terminate, clearIndexedDbPersistence,
+} from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
 
-const storageKey = "daily-nutrition-pwa-v1";
-const supabaseUrl = "https://cxewqhmfpqcsfjqdokud.supabase.co";
-const supabaseAnonKey = "sb_publishable_Jz2mLPi94Dp7Vkve2XcGoQ_a9E5u8BG";
-const cloudTableName = "nutrition_states";
-const cloudClient = window.supabase?.createClient(supabaseUrl, supabaseAnonKey) || null;
+const app = firebaseConfig && initializeApp(firebaseConfig);
+const auth = app && getAuth(app);
+const db = app && initializeFirestore(app, {
+  localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+});
 const entryColors = [...document.querySelector("#entryTemplate").content.querySelectorAll("option")].map(option => option.value);
 const defaultEntryColor = "white";
 
@@ -21,16 +33,12 @@ const defaultFoods = [
 let state = createDefaultState();
 let selectedDate = state.lastSelectedDate;
 let visibleMonth = startOfMonth(parseDateInput(selectedDate));
-let storageWarningShown = false;
 let currentUser = null;
-let syncTimer = null;
-let cloudTimestamp = null;
-let savePending = false;
-let conflicted = false;
 let currentView = "home";
 let editingId = null;
 let cloudReady = false;
-let saveQueue = Promise.resolve(true);
+let stopListening = null;
+let hasPendingWrites = false;
 
 const els = {
   appShell: document.querySelector("#appShell"),
@@ -86,8 +94,8 @@ const els = {
   authStatus: document.querySelector("#authStatus"),
   signUpButton: document.querySelector("#signUpButton"),
   resetPasswordButton: document.querySelector("#resetPasswordButton"),
-  newPasswordForm: document.querySelector("#newPasswordForm"),
-  newPasswordInput: document.querySelector("#newPasswordInput"),
+  importButton: document.querySelector("#importButton"),
+  backupFile: document.querySelector("#backupFile"),
   manualSyncButton: document.querySelector("#manualSyncButton"),
   signOutButton: document.querySelector("#signOutButton"),
 };
@@ -151,12 +159,11 @@ function bindEvents() {
       color: original?.color ?? defaultEntryColor,
     };
     if (!entry.name || !isDateInputValue(date)) return;
-    if (original) Object.assign(original, entry);
-    else state.entries.push(entry);
-    setSelectedDate(entry.date, false);
-    saveState();
+    const fields = original
+      ? { name: entry.name, protein: entry.protein, calories: entry.calories }
+      : entry;
+    saveChange(date, { entries: { [entry.id]: fields } });
     resetEntryForm();
-    render();
     els.entryName.focus();
   });
 
@@ -171,15 +178,11 @@ function bindEvents() {
     event.preventDefault();
     const weight = roundWeight(toDecimalNumber(els.weightInput.value));
     if (weight <= 0) return;
-    state.weights[selectedDate] = weight;
-    saveState();
-    render();
+    saveChange(selectedDate, { weight });
   });
 
   els.clearWeightButton.addEventListener("click", () => {
-    delete state.weights[selectedDate];
-    saveState();
-    render();
+    saveChange(selectedDate, { weight: deleteField() });
   });
 
   els.foodForm.addEventListener("submit", (event) => {
@@ -194,10 +197,11 @@ function bindEvents() {
     };
 
     if (!food.name || !food.basis) return;
-    state.foods.push(food);
-    saveState();
+    saveChange("foods", {
+      items: { [food.id]: food },
+      order: [...state.foods.map(item => item.id), food.id],
+    });
     els.foodForm.reset();
-    renderFoodTools();
   });
 
   els.exportForm.addEventListener("submit", (event) => {
@@ -206,45 +210,24 @@ function bindEvents() {
   });
 
   els.backupButton.addEventListener("click", exportBackup);
-  els.resetButton.addEventListener("click", () => {
-    if (currentUser || !window.confirm("清除這台裝置的本機資料？雲端紀錄會保留。")) return;
-    for (const key of Object.keys(localStorage)) {
-      if (key === storageKey || key.startsWith(storageKey + ":")) localStorage.removeItem(key);
-    }
-    state = createDefaultState();
-    render();
-  });
-  window.addEventListener("pagehide", flushCloudSave);
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) flushCloudSave();
-  });
-
+  els.importButton.addEventListener("click", () => els.backupFile.click());
+  els.backupFile.addEventListener("change", () => importBackup(els.backupFile.files[0]));
+  els.resetButton.addEventListener("click", clearOfflineCache);
   els.updateButton.addEventListener("click", refreshAppVersion);
-
-  els.authForm.addEventListener("submit", async (event) => {
+  els.authForm.addEventListener("submit", event => {
     event.preventDefault();
-    await signInWithPassword();
+    authenticate("login");
   });
-
-  els.signUpButton.addEventListener("click", async () => {
-    await signUpWithPassword();
-  });
-
-  els.resetPasswordButton.addEventListener("click", async () => {
-    await requestPasswordReset();
-  });
-
-  els.newPasswordForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    await saveNewPassword();
-  });
-
-  els.manualSyncButton.addEventListener("click", async () => {
-    await syncCloudState();
-  });
-
+  els.signUpButton.addEventListener("click", () => authenticate("signup"));
+  els.resetPasswordButton.addEventListener("click", () => authenticate("reset"));
+  els.manualSyncButton.addEventListener("click", syncCloudState);
   els.signOutButton.addEventListener("click", async () => {
-    await signOut();
+    if (hasPendingWrites && !window.confirm("仍有未同步的修改，確定登出？")) return;
+    try {
+      await signOut(auth);
+    } catch (error) {
+      setAuthStatus(cloudError(error));
+    }
   });
 }
 
@@ -268,22 +251,16 @@ function showDayView(dateValue = selectedDate) {
 
 function updateAppView() {
   const isLoggedIn = Boolean(currentUser) && cloudReady;
-  const isRecovery = isPasswordRecoveryVisible();
-
-  if (!isLoggedIn || isRecovery) {
-    currentView = "home";
-  } else if (currentView === "home") {
-    currentView = "calendar";
-  }
-
-  const activeView = isLoggedIn && !isRecovery ? currentView : "home";
+  if (!isLoggedIn) currentView = "home";
+  else if (currentView === "home") currentView = "calendar";
+  const activeView = currentView;
   const isCalendarView = activeView === "calendar";
   const isDayView = activeView === "day";
 
   document.body.dataset.view = activeView;
   els.appShell.dataset.view = activeView;
   els.workspace.dataset.view = activeView;
-  els.workspace.hidden = !isLoggedIn || isRecovery;
+  els.workspace.hidden = !isLoggedIn;
   els.calendarPane.hidden = !isCalendarView;
   els.exportPane.hidden = !isCalendarView;
   els.dayPane.hidden = !isDayView;
@@ -357,7 +334,7 @@ function editEntry(entry) {
 }
 
 function renderDay() {
-  cancelDrag();
+  cancelDrag(els.entryList);
   const date = parseDateInput(selectedDate);
   const totals = getTotalsForDate(selectedDate);
   const weight = getWeightForDate(selectedDate);
@@ -370,7 +347,9 @@ function renderDay() {
   els.dailyCalories.textContent = totals.calories;
   els.dailyProtein.textContent = formatAmount(totals.protein);
   els.entryDate.value = selectedDate;
-  els.weightInput.value = weight ? formatWeight(weight, "") : "";
+  if (document.activeElement !== els.weightInput) {
+    els.weightInput.value = weight ? formatWeight(weight, "") : "";
+  }
   els.entryList.innerHTML = "";
 
   if (!entries.length) {
@@ -392,39 +371,30 @@ function renderDay() {
     picker.value = node.dataset.color;
     picker.setAttribute("aria-label", entry.name + " 顏色");
     picker.addEventListener("change", () => {
-      entry.color = normalizeEntryColor(picker.value);
-      node.dataset.color = entry.color;
-      saveState();
+      const color = normalizeEntryColor(picker.value);
+      saveChange(entry.date, { entries: { [entry.id]: { color } } });
     });
     node.querySelector(".edit-entry").addEventListener("click", () => editEntry(entry));
     node.querySelector("[data-entry-delete]").addEventListener("click", () => {
       if (!window.confirm("刪除「" + entry.name + "」這筆紀錄？")) return;
       if (editingId === entry.id) resetEntryForm();
-      state.entries = state.entries.filter((item) => item.id !== entry.id);
-      saveState();
-      render();
+      saveChange(entry.date, { entries: { [entry.id]: deleteField() } });
     });
     els.entryList.append(node);
   });
 }
 
 function saveEntryOrder(ids) {
-  const positions = new Map(ids.map((id, index) => [id, index]));
-  for (const entry of state.entries) {
-    if (entry.date === selectedDate && positions.has(entry.id)) entry.sortOrder = positions.get(entry.id);
-  }
-  saveState();
+  const entries = Object.fromEntries(ids.map((id, sortOrder) => [id, { sortOrder }]));
+  saveChange(selectedDate, { entries });
 }
 
 function saveFoodOrder(ids) {
   // When searching, only swap the visible items within their original slots.
-  const foods = new Map(state.foods.map(food => [food.id, food]));
   const visible = new Set(ids);
   let next = 0;
-  state.foods = state.foods.map(food => visible.has(food.id) ? foods.get(ids[next++]) : food);
-  saveState();
-  renderFoodSelect();
-  updateCalculator();
+  const order = state.foods.map(food => visible.has(food.id) ? ids[next++] : food.id);
+  saveChange("foods", { order });
 }
 
 function renderFoodTools() {
@@ -450,7 +420,7 @@ function renderFoodSelect() {
 }
 
 function renderFoodTable() {
-  cancelDrag();
+  cancelDrag(els.foodTableBody);
   const query = els.foodSearch.value.trim().toLocaleLowerCase();
   els.foodTableBody.innerHTML = "";
 
@@ -488,9 +458,8 @@ function renderFoodTable() {
         removeButton.textContent = "移除";
         removeButton.addEventListener("click", () => {
           if (!window.confirm("移除自訂食物「" + food.name + "」？")) return;
-          state.foods = state.foods.filter((item) => item.id !== food.id);
-          saveState();
-          renderFoodTools();
+          const order = state.foods.filter(item => item.id !== food.id).map(item => item.id);
+          saveChange("foods", { items: { [food.id]: deleteField() }, order });
         });
         actionCell.append(removeButton);
       }
@@ -595,270 +564,221 @@ function getWeightForDate(dateValue) {
   return Number.isFinite(weight) && weight > 0 ? weight : null;
 }
 
-function setSelectedDate(dateValue, shouldSave = true) {
+function setSelectedDate(dateValue) {
   if (!isDateInputValue(dateValue)) return;
   selectedDate = dateValue;
   state.lastSelectedDate = dateValue;
   visibleMonth = startOfMonth(parseDateInput(dateValue));
   els.entryDate.value = dateValue;
-  if (shouldSave) cacheState();
 }
 
-function cacheState() {
-  if (!currentUser) return;
+function setAuthStatus(message) {
+  els.authStatus.textContent = message;
+}
+
+function cloudError(error) {
+  const messages = {
+    "auth/email-already-in-use": "此信箱已建立帳號，請登入或重設密碼。",
+    "auth/invalid-email": "請確認信箱格式。",
+    "auth/invalid-credential": "信箱或密碼錯誤。",
+    "auth/weak-password": "請使用至少 6 碼的密碼。",
+    "auth/network-request-failed": "請確認網路連線。",
+    "auth/too-many-requests": "嘗試次數過多，請稍後再試。",
+    "permission-denied": "無法存取資料，請檢查 Firestore 權限。",
+    "unavailable": "目前無法連線，請稍後再試。",
+  };
+  return messages[error.code] || error.message || "請稍後再試。";
+}
+
+async function authenticate(action) {
+  if (!auth) return;
+  const email = els.authEmail.value.trim();
+  const password = els.authPassword.value;
+  if (!els.authEmail.reportValidity()) return;
+  if (action !== "reset" && !els.authPassword.reportValidity()) return;
+  els.authForm.inert = true;
   try {
-    localStorage.setItem(storageKey + ":" + currentUser.id, JSON.stringify(state));
-  } catch {
-    if (!storageWarningShown) {
-      storageWarningShown = true;
-      window.alert("瀏覽器無法保留本機快取，請確認雲端已同步。");
+    if (action === "reset") {
+      await sendPasswordResetEmail(auth, email);
+      setAuthStatus("請到信箱查看密碼重設信。");
+    } else {
+      setAuthStatus("登入中...");
+      const login = action === "signup" ? createUserWithEmailAndPassword : signInWithEmailAndPassword;
+      await login(auth, email, password);
     }
+  } catch (error) {
+    setAuthStatus(cloudError(error));
+  } finally {
+    els.authForm.inert = false;
   }
 }
 
-function saveState() {
-  if (!currentUser || !cloudReady) return;
-  cacheState();
-  savePending = true;
-  if (conflicted) return;
-  setAuthStatus("儲存中...");
-  window.clearTimeout(syncTimer);
-  syncTimer = window.setTimeout(flushCloudSave, 250);
-}
-
-async function initCloudAuth() {
-  if (!cloudClient) {
-    setAuthStatus("無法載入雲端同步套件，請檢查連線再重新整理。");
+function initCloudAuth() {
+  if (!auth) {
+    els.authForm.inert = true;
+    setAuthStatus("尚未設定 Firebase 專案。");
     return;
   }
-
-  setAuthStatus("檢查登入狀態中...");
-  const { data, error } = await cloudClient.auth.getSession();
-  if (error) {
-    setAuthStatus(`登入狀態讀取失敗：${error.message}`);
-    return;
-  }
-
-  await handleCloudSession(data.session);
-  cloudClient.auth.onAuthStateChange((event, session) => {
-    if (event === "PASSWORD_RECOVERY") {
-      showPasswordRecoveryForm();
-      currentUser = session?.user || null;
-      updateAuthUi();
-      setAuthStatus("請輸入新密碼。");
+  onAuthStateChanged(auth, user => {
+    stopListening?.();
+    currentUser = user;
+    cloudReady = false;
+    hasPendingWrites = false;
+    state = createDefaultState();
+    currentView = "home";
+    resetEntryForm();
+    els.foodForm.reset();
+    els.foodSearch.value = "";
+    els.authPassword.value = "";
+    els.backupStatus.textContent = "";
+    els.authForm.hidden = Boolean(user);
+    els.signOutButton.hidden = !user;
+    els.manualSyncButton.hidden = !user;
+    els.resetButton.hidden = Boolean(user);
+    els.workspace.inert = false;
+    render();
+    if (!user) {
+      setAuthStatus("請用信箱和密碼登入。");
       return;
     }
-    handleCloudSession(session);
+    els.authEmail.value = user.email;
+    listenToRecords();
+  }, error => setAuthStatus(cloudError(error)));
+}
+
+function userRecords() {
+  return collection(db, "users", currentUser.uid, "records");
+}
+
+function listenToRecords() {
+  stopListening?.();
+  const user = currentUser;
+  setAuthStatus("讀取雲端紀錄中...");
+  stopListening = onSnapshot(userRecords(), { includeMetadataChanges: true }, snapshot => {
+    if (user !== currentUser) return;
+    const { fromCache, hasPendingWrites: pending } = snapshot.metadata;
+    hasPendingWrites = pending;
+    if (!cloudReady && fromCache && snapshot.empty) {
+      setAuthStatus("等待連線以讀取帳號資料...");
+      return;
+    }
+    const changed = new Set(snapshot.docChanges().map(change => change.doc.id));
+    if (!cloudReady || changed.size) {
+      const records = snapshot.docs.map(item => [item.id, item.data()]);
+      state = normalizeStoredState(unpackRecords(records));
+      if (!cloudReady) {
+        setSelectedDate(state.lastSelectedDate);
+        els.exportStartDate.value = toDateInputValue(startOfMonth(visibleMonth));
+        els.exportEndDate.value = selectedDate;
+        cloudReady = true;
+        render();
+      } else {
+        state.lastSelectedDate = selectedDate;
+        if (changed.has("foods")) renderFoodTools();
+        if (changed.has(selectedDate)) renderDay();
+        if ([...changed].some(isDateInputValue)) renderCalendar();
+      }
+    }
+    const status = pending ? "等待同步" : fromCache ? "離線快取" : "已同步";
+    setAuthStatus(status + "：" + user.email);
+  }, error => {
+    if (user !== currentUser) return;
+    cloudReady = false;
+    updateAppView();
+    setAuthStatus(cloudError(error));
   });
 }
 
-async function signInWithPassword() {
-  if (!cloudClient) {
-    setAuthStatus("雲端同步套件尚未載入，請稍後再試。");
-    return;
+async function saveChange(recordId, fields) {
+  if (!currentUser || !cloudReady) return;
+  const user = currentUser;
+  try {
+    const records = userRecords();
+    const batch = writeBatch(db);
+    // Only touch the edited fields. The profile also guards concurrent imports.
+    batch.set(doc(records, recordId), fields, { merge: true });
+    batch.set(doc(records, "profile"), { lastSelectedDate: selectedDate });
+    hasPendingWrites = true;
+    setAuthStatus("等待同步...");
+    await batch.commit();
+  } catch (error) {
+    if (user === currentUser) {
+      setAuthStatus("儲存失敗：" + cloudError(error));
+      hasPendingWrites = false;
+    }
   }
-
-  const email = els.authEmail.value.trim();
-  const password = els.authPassword.value;
-  if (!email || !password) return;
-
-  setAuthStatus("登入中...");
-  const { error } = await cloudClient.auth.signInWithPassword({
-    email,
-    password,
-  });
-
-  if (error) {
-    setAuthStatus(`登入失敗：${formatCloudError(error)}`);
-    return;
-  }
-
-  setAuthStatus("登入成功，載入雲端資料中...");
-}
-
-async function signUpWithPassword() {
-  if (!cloudClient) {
-    setAuthStatus("雲端同步套件尚未載入，請稍後再試。");
-    return;
-  }
-
-  const email = els.authEmail.value.trim();
-  const password = els.authPassword.value;
-  if (!email || !password) return;
-
-  if (password.length < 6) {
-    setAuthStatus("建立帳號失敗：密碼至少需要 6 碼。");
-    return;
-  }
-
-  setAuthStatus("建立帳號中...");
-  const { data, error } = await cloudClient.auth.signUp({
-    email,
-    password,
-  });
-
-  if (error) {
-    setAuthStatus(`建立帳號失敗：${formatCloudError(error)}`);
-    return;
-  }
-
-  if (!data.session) {
-    setAuthStatus("帳號已建立，請先到信箱完成確認後再登入。");
-    return;
-  }
-
-  setAuthStatus("帳號已建立，載入雲端資料中...");
-}
-
-async function requestPasswordReset() {
-  if (!cloudClient) {
-    setAuthStatus("雲端同步套件尚未載入，請稍後再試。");
-    return;
-  }
-
-  const email = els.authEmail.value.trim();
-  if (!email) {
-    setAuthStatus("請先輸入 email。");
-    return;
-  }
-
-  setAuthStatus("寄送設定密碼信中...");
-  const { error } = await cloudClient.auth.resetPasswordForEmail(email, {
-    redirectTo: getAuthRedirectUrl(),
-  });
-
-  if (error) {
-    setAuthStatus(`設定密碼信寄送失敗：${formatCloudError(error)}`);
-    return;
-  }
-
-  setAuthStatus("設定密碼信已寄出，請到信箱點連結。");
-}
-
-async function saveNewPassword() {
-  if (!cloudClient) return;
-
-  const password = els.newPasswordInput.value;
-  if (password.length < 6) {
-    setAuthStatus("新密碼至少需要 6 碼。");
-    return;
-  }
-
-  setAuthStatus("儲存新密碼中...");
-  const { error } = await cloudClient.auth.updateUser({ password });
-
-  if (error) {
-    setAuthStatus(`新密碼儲存失敗：${formatCloudError(error)}`);
-    return;
-  }
-
-  els.newPasswordInput.value = "";
-  hidePasswordRecoveryForm();
-  setAuthStatus("新密碼已設定，載入雲端資料中...");
-  const { data } = await cloudClient.auth.getSession();
-  await handleCloudSession(data.session);
-}
-
-async function signOut() {
-  if (!cloudClient) return;
-  if (!await flushCloudSave() && !window.confirm("仍有未同步的修改，建議先下載完整備份。確定登出？")) return;
-  const { error } = await cloudClient.auth.signOut();
-  if (error) setAuthStatus(formatCloudError(error));
-}
-
-async function handleCloudSession(session) {
-  const user = session?.user || null;
-  if (user && currentUser?.id === user.id && cloudReady) return;
-  clearTimeout(syncTimer);
-  currentUser = user;
-  saveQueue = Promise.resolve(true);
-  cloudReady = false;
-  savePending = false;
-  conflicted = false;
-  cloudTimestamp = null;
-  state = createDefaultState();
-  resetEntryForm();
-  els.foodForm.reset();
-  els.foodSearch.value = "";
-  els.backupStatus.textContent = "";
-  updateAuthUi();
-  if (!user) {
-    hidePasswordRecoveryForm();
-    setAuthStatus("請用信箱和密碼登入。");
-    return;
-  }
-  els.authEmail.value = user.email || "";
-  els.authPassword.value = "";
-  await syncCloudState();
 }
 
 async function syncCloudState() {
+  if (!currentUser) return;
+  if (!cloudReady) {
+    listenToRecords();
+    return;
+  }
   const user = currentUser;
-  if (!user || !cloudClient) return;
   els.manualSyncButton.disabled = true;
-  els.workspace.inert = true;
   try {
-    if (conflicted) {
-      if (!window.confirm("重新載入雲端將捨棄這台裝置未同步的修改。已備份並確認重新載入？")) return;
-    } else if (!await flushCloudSave()) return;
-    if (currentUser !== user) return;
-    setAuthStatus("同步中...");
-    const { data, error } = await cloudClient.from(cloudTableName)
-      .select("data, updated_at").eq("user_id", user.id).maybeSingle();
-    if (currentUser !== user) return;
-    if (error) throw error;
-    cloudTimestamp = data?.updated_at ?? null;
-    saveQueue = Promise.resolve(true);
-    state = normalizeStoredState(data?.data);
-    cloudReady = true;
-    conflicted = false;
-    savePending = false;
-    setSelectedDate(state.lastSelectedDate);
-    resetEntryForm();
-    render();
-    setAuthStatus("已同步：" + user.email);
+    if (!navigator.onLine) throw new Error("離線中，連線後會自動同步。");
+    await waitForPendingWrites(db);
+    if (user !== currentUser) return;
+    await getDocsFromServer(userRecords());
+    if (user === currentUser && !hasPendingWrites) setAuthStatus("已同步：" + user.email);
   } catch (error) {
-    if (currentUser === user) setAuthStatus("同步失敗：" + formatCloudError(error));
+    if (user === currentUser) setAuthStatus(cloudError(error));
   } finally {
-    if (currentUser === user) {
-      els.workspace.inert = false;
-      els.manualSyncButton.disabled = false;
-    }
+    els.manualSyncButton.disabled = false;
   }
 }
 
-function flushCloudSave() {
-  clearTimeout(syncTimer);
+async function clearOfflineCache() {
+  if (!db || currentUser || !window.confirm("清除這台裝置的離線快取？尚未同步的修改將會遺失。")) return;
+  try {
+    await terminate(db);
+    await clearIndexedDbPersistence(db);
+  } catch {
+    window.alert("請先關閉其他分頁，再試一次。");
+  } finally {
+    location.reload();
+  }
+}
+
+async function importBackup(file) {
+  if (!file || !currentUser || !cloudReady) return;
   const user = currentUser;
-  if (!user || !cloudReady || !savePending || conflicted) return saveQueue;
-  savePending = false;
-  const data = serializeState(state);
-  saveQueue = saveQueue.then(async () => {
-    if (currentUser !== user || conflicted) return false;
-    const updated_at = new Date().toISOString();
-    const table = cloudClient.from(cloudTableName);
-    const query = cloudTimestamp
-      ? table.update({ data, updated_at }).eq("user_id", user.id).eq("updated_at", cloudTimestamp)
-      : table.insert({ user_id: user.id, data, updated_at });
-    const result = await query.select("updated_at").maybeSingle();
-    if (currentUser !== user) return false;
-    if (result.error && result.error.code !== "23505") throw result.error;
-    if (!result.data) {
-      conflicted = true;
-      setAuthStatus("其他裝置有更新。請先下載完整備份，再按立即同步。");
-      return false;
+  const records = userRecords();
+  els.backupStatus.textContent = "";
+  els.workspace.inert = true;
+  try {
+    const builtIns = defaultFoods.map(food => food.id);
+    const raw = parseBackup(await file.text(), isDateInputValue, builtIns, entryColors);
+    const data = serializeState(normalizeStoredState(raw));
+    if (user !== currentUser) return;
+    const existing = await getDocsFromServer(query(records, limit(1)));
+    const message = "此帳號已有雲端紀錄，為避免覆蓋，已停止匯入。";
+    if (!existing.empty) throw new Error(message);
+    if (user !== currentUser || !window.confirm("匯入至 " + user.email + "？\n" + backupSummary(data))) return;
+    els.backupStatus.textContent = "匯入中...";
+    const packed = packRecords(data);
+    const profile = doc(records, "profile");
+    await runTransaction(db, async transaction => {
+      if ((await transaction.get(profile)).exists()) throw new Error(message);
+      if (currentUser !== user) throw new Error("登入帳號已變更。");
+      for (const [id, fields] of packed) transaction.set(doc(records, id), fields);
+    });
+    if (user !== currentUser) return;
+    setSelectedDate(data.lastSelectedDate);
+    els.exportStartDate.value = toDateInputValue(startOfMonth(visibleMonth));
+    els.exportEndDate.value = selectedDate;
+    render();
+    els.backupStatus.textContent = "已匯入：" + backupSummary(data);
+  } catch (error) {
+    if (user === currentUser) {
+      els.backupStatus.textContent = error instanceof SyntaxError ? "無法讀取 JSON 備份。" : cloudError(error);
     }
-    cloudTimestamp = result.data.updated_at;
-    if (!savePending) setAuthStatus("已同步：" + user.email);
-    return true;
-  }).catch(error => {
-    if (currentUser === user) {
-      savePending = true;
-      setAuthStatus("雲端儲存失敗：" + formatCloudError(error));
-    }
-    return false;
-  });
-  return saveQueue;
+  } finally {
+    els.workspace.inert = false;
+    els.backupFile.value = "";
+  }
 }
 
 function serializeState(source) {
@@ -871,63 +791,9 @@ function serializeState(source) {
   };
 }
 
-function updateAuthUi() {
-  const isLoggedIn = Boolean(currentUser);
-  if (!isLoggedIn) {
-    currentView = "home";
-  } else if (currentView === "home" && !isPasswordRecoveryVisible()) {
-    currentView = "calendar";
-  }
-
-  if (!isPasswordRecoveryVisible()) {
-    els.authForm.hidden = isLoggedIn;
-  }
-  els.signOutButton.hidden = !isLoggedIn;
-  els.resetButton.hidden = isLoggedIn;
-  els.manualSyncButton.hidden = !isLoggedIn;
-  els.manualSyncButton.disabled = !isLoggedIn;
-  updateAppView();
-}
-
-function showPasswordRecoveryForm() {
-  currentView = "home";
-  els.authForm.hidden = true;
-  els.newPasswordForm.hidden = false;
-  els.newPasswordInput.focus();
-  updateAppView();
-}
-
-function hidePasswordRecoveryForm() {
-  els.newPasswordForm.hidden = true;
-  els.authForm.hidden = Boolean(currentUser);
-  updateAppView();
-}
-
-function isPasswordRecoveryVisible() {
-  return !els.newPasswordForm.hidden;
-}
-
-function setAuthStatus(message) {
-  els.authStatus.textContent = message;
-}
-
-function getAuthRedirectUrl() {
-  return `${window.location.origin}${window.location.pathname}`;
-}
-
-function formatCloudError(error) {
-  if (error?.code === "42P01" || error?.code === "PGRST205") {
-    return "找不到資料表，請先在 Supabase SQL Editor 執行 supabase-schema.sql。";
-  }
-  if (error?.message?.includes("Email not confirmed")) return "信箱尚未確認，請先到信箱點確認信。";
-  if (error?.message?.includes("Invalid login credentials")) return "信箱或密碼錯誤。";
-  if (error?.message) return error.message;
-  return "未知錯誤";
-}
-
 async function refreshAppVersion() {
   const originalText = els.updateButton.querySelector(".button-text").textContent;
-  if (!await flushCloudSave()) return;
+  if (hasPendingWrites && !window.confirm("仍有未同步的修改，確定更新版本？")) return;
   els.updateButton.disabled = true;
   els.updateButton.querySelector(".button-text").textContent = "更新中";
 
@@ -955,8 +821,8 @@ function exportBackup() {
   const backup = {
     format: "calorie-pwa",
     version: 1,
-    source: "supabase",
-    userId: currentUser.id,
+    source: "firebase",
+    userId: currentUser.uid,
     exportedAt: new Date().toISOString(),
     data,
   };
@@ -1048,25 +914,7 @@ function normalizeEntries(entries) {
     }))
     .filter((entry) => isDateInputValue(entry.date) && entry.name);
 
-  return normalizeEntrySortOrders(normalized);
-}
-
-function normalizeEntrySortOrders(entries) {
-  const grouped = new Map();
-  entries.forEach((entry) => {
-    if (!grouped.has(entry.date)) grouped.set(entry.date, []);
-    grouped.get(entry.date).push(entry);
-  });
-
-  grouped.forEach((items) => {
-    items.sort(compareEntryOrder);
-    items.forEach((entry, index) => {
-      entry.sortOrder = index;
-      entry.color = normalizeEntryColor(entry.color);
-    });
-  });
-
-  return entries;
+  return normalized;
 }
 
 function toEntrySortOrder(value, fallback) {

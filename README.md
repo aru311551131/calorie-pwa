@@ -13,21 +13,23 @@
 - 內建肉品生食重與雞蛋營養表
 - 依份數快速試算營養素
 - 新增自己的食物到營養表，並自由設定基準文字
-- Email + 密碼登入後同步到 Supabase
-- PWA manifest 與 Service Worker，可安裝到手機主畫面並離線開啟
+- 每筆飲食可編輯、拖曳排序和選擇六種底色，營養表也支援排序
+- Email + 密碼登入 Firebase，依帳號同步 Firestore
+- 完整 JSON 備份與匯入
+- 安裝到手機主畫面，已登入的裝置可使用快取並在恢復連線後同步
 
-## Supabase 設定
+## Firebase 設定
 
-1. 到 Supabase Project 的 `SQL Editor`。
-2. 執行 `supabase-schema.sql`。
-3. 到 `Authentication` -> `URL Configuration`。
-4. `Site URL` 設成 `https://aru311551131.github.io/calorie-pwa/`。
-5. 如果有 `Redirect URLs`，加入 `https://aru311551131.github.io/calorie-pwa/`。
-6. 到 `Authentication` -> `Providers` -> `Email`，確認 Email provider 開啟，並允許 email/password 登入。
+1. 在 Firebase Console 建立專案，新增 Web App。將公開的 `firebaseConfig` 放入 `firebase-config.js`。
+2. 在 Authentication 開啟 Email/Password 登入。
+3. 建立預設的 Firestore Standard 資料庫，選正式模式。將 `firestore.rules` 發布到該資料庫的 Rules。此規則檔適用於本 App 專用的新專案。
+4. 用測試帳號確認登入、寫入與重開後的同步，再發布正式版。更新 PWA 資產或 Firebase 設定時要更新 `sw.js` 的快取版本。
 
-登入後，如果帳號已有雲端資料，app 會載入雲端資料並覆蓋目前裝置的 localStorage。若帳號還沒有雲端資料，第一次登入會用目前本機資料建立雲端資料。未登入時仍可用本機模式。
+## 搬移紀錄
 
-若原本帳號是 magic link 登入建立、尚未設定密碼，可在 app 輸入 email 後按「設定/忘記密碼」，收信後回到 app 設定新密碼。
+切換前在舊版「輸出數據」下載最新的完整 JSON 備份。CSV 僅含每日統計。備份檔存放在私人裝置，請勿提交到 GitHub。
+
+使用原本的 Email 在 Firebase 版建立帳號，先在日曆下方「匯入備份」選擇 JSON，確認信箱與筆數。匯入只接受空帳號，以單次交易完成。核對匯入結果後，其他裝置登入同一帳號即可。
 
 ## GitHub Pages 部署
 
@@ -47,6 +49,4 @@
 
 ## 資料儲存
 
-資料存在目前裝置瀏覽器的 `localStorage`。換手機、清除 Safari 網站資料、或換瀏覽器時，紀錄不會自動同步。
-
-如果之後需要跨裝置同步，可以再加 GitHub Gist、Supabase、Firebase 或 iCloud CloudKit 版本。
+每個帳號使用 `users/{uid}/records`。日期文件保存體重和各筆飲食，`foods` 保存自訂食物與整張營養表的順序，`profile` 保存最後修改時選取的日期。

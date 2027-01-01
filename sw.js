@@ -1,10 +1,15 @@
-const cacheName = "daily-nutrition-pwa-v16";
+const cacheName = "daily-nutrition-pwa-v17";
 const assets = [
   "./",
   "./index.html",
   "./styles.css",
   "./app.js",
   "./sorting.js",
+  "./records.js",
+  "./firebase-config.js",
+  "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js",
+  "https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js",
+  "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js",
   "./manifest.webmanifest",
   "./icon.svg",
   "./icon-192.png",

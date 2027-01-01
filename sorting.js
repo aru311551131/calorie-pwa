@@ -35,7 +35,7 @@ export function sortHandle(row, item, onChange) {
     const bounds = row.getBoundingClientRect();
     const centerOffset = bounds.top + bounds.height / 2 - pointerY;
     let frame;
-    activeDrag = cancel;
+    activeDrag = { parent, cancel };
     row.classList.add("is-dragging");
 
     function position() {
@@ -88,6 +88,6 @@ export function sortHandle(row, item, onChange) {
   return handle;
 }
 
-export function cancelDrag() {
-  activeDrag?.();
+export function cancelDrag(parent) {
+  if (activeDrag?.parent === parent) activeDrag.cancel();
 }
