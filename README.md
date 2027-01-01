@@ -20,7 +20,7 @@
 
 ## Firebase 設定
 
-1. 在 Firebase Console 建立專案，新增 Web App。將公開的 `firebaseConfig` 放入 `firebase-config.js`。
+1. 網頁版設定在 `firebase-config.js`，目前連接 `lolai-nutrition-app`。若自行部署，請換成自己專案的 Web App 公開設定。
 2. 在 Authentication 開啟 Email/Password 登入。
 3. 建立預設的 Firestore Standard 資料庫，選正式模式。將 `firestore.rules` 發布到該資料庫的 Rules。此規則檔適用於本 App 專用的新專案。
 4. 用測試帳號確認登入、寫入與重開後的同步，再發布正式版。更新 PWA 資產或 Firebase 設定時要更新 `sw.js` 的快取版本。

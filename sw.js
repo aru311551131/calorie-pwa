@@ -1,4 +1,4 @@
-const cacheName = "daily-nutrition-pwa-v17";
+const cacheName = "daily-nutrition-pwa-v18";
 const assets = [
   "./",
   "./index.html",
